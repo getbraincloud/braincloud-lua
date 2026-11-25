@@ -50,8 +50,15 @@ return TestUtils.buildRunner("Relay", nil, function(client)
 		local cd = server.connectData
 		local host, port = cd.address, cd.ports[connectionType]
 		if secure then
-			-- wss uses the server-provided URL as-is; no port
-			assert(cd.secureUrl, "connectData has no secureUrl")
+			-- wss uses the server-provided URL as-is; no port. Only sent when the app has relayServerSecureEnabled.
+			if not cd.secureUrl then
+				rtt:deregisterRTTLobbyCallback()
+				rtt:disableRTT()
+				TestUtils.await("DeleteUser", function(cb)
+					client.playerState:deleteUser(cb)
+				end)
+				TestUtils.skip("connectData has no secureUrl")
+			end
 			host, port = cd.secureUrl, 0
 		end
 		assert(port, "no " .. connectionType .. " port in connectData")
@@ -121,7 +128,10 @@ return TestUtils.buildRunner("Relay", nil, function(client)
 
 	return {
 		{ name = "FullFlowWebSocket", fn = function() fullFlow("ws", false) end },
-		{ name = "FullFlowWSS", fn = function() fullFlow("ws", false, true) end },
+		{ name = "FullFlowWSS", fn = function()
+			if os.getenv("BC_SKIP_WSS") then TestUtils.skip("BC_SKIP_WSS set") end
+			fullFlow("ws", false, true)
+		end },
 		{ name = "FullFlowTCP", fn = function() fullFlow("tcp", false) end },
 		{ name = "FullFlowUDP", fn = function() fullFlow("udp", false) end },
 		{ name = "FullFlowEndMatch", fn = function() fullFlow("ws", true) end },

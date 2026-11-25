@@ -23,7 +23,7 @@ end
 TestUtils.ids = loadIds(os.getenv("BC_TEST_IDS") or "test_ids.txt")
 
 local wrapper = BrainCloud.new("tests")
--- BC_TEST_CONFIG: folder holding the setup tool's braincloud_config.lua (bccm sets it when data/ has one).
+-- BC_TEST_CONFIG: folder holding a setup-tool braincloud_config.lua to init from instead of the ids file.
 local configDir = os.getenv("BC_TEST_CONFIG")
 if configDir then
 	package.path = configDir .. "/?.lua;" .. package.path

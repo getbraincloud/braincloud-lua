@@ -2,3 +2,5 @@
 native-src/.work/
 tests/test_ids*.txt
 /tests/love/braincloud_config.lua
+# setup tool tuning beside the test config (hashed name), restored from data/test_lua_tuning.lua
+/tests/love/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].lua
