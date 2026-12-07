@@ -83,6 +83,27 @@ end
 
 local isWeb = isLove and love.system and love.system.getOS() == "Web"
 
+-- LuaRocks installs don't ship native/cacert.pem
+local SYSTEM_CA_FILES = {
+	"/etc/ssl/certs/ca-certificates.crt",
+	"/etc/pki/tls/certs/ca-bundle.crt",
+	"/etc/ssl/ca-bundle.pem",
+	"/etc/ssl/cert.pem",
+}
+
+local function systemCaFile()
+	local env = os.getenv("SSL_CERT_FILE")
+	if env and fileExists(env) then
+		return env
+	end
+	for _, p in ipairs(SYSTEM_CA_FILES) do
+		if fileExists(p) then
+			return p
+		end
+	end
+	return nil
+end
+
 local info
 -- Paths/sources needed to stand up networking in this state or a love.thread.
 function Native.info()
@@ -98,15 +119,23 @@ function Native.info()
 		info.sslPath = realPath("native/" .. dir .. "/ssl." .. ext)
 		info.httpsPath = realPath("native/" .. dir .. "/https." .. ext)
 	end
-	info.cafile = realPath("native/cacert.pem")
+	info.cafile = realPath("native/cacert.pem") or systemCaFile()
 	info.sslLua = Native.readSource("lib/luasec/ssl.lua")
 	info.httpsLua = Native.readSource("lib/luasec/https.lua")
+	info.hostcheckLua = Native.readSource("net/hostcheck.lua")
 	return info
 end
 
 -- Installs ssl / ssl.https preloads from a Native.info() table. Source form so love.thread workers can run it too.
 Native.INSTALL_SSL_SOURCE = [[
 local cfg = ...
+-- always ours (even over a luarocks LuaSec): our ssl.https checks the hostname
+if cfg.hostcheckLua then
+	package.preload["ssl.hostcheck"] = function() return assert(loadstring(cfg.hostcheckLua, "=hostcheck.lua"))() end
+end
+if cfg.httpsLua and not package.loaded["ssl.https"] then
+	package.preload["ssl.https"] = function() return assert(loadstring(cfg.httpsLua, "=ssl/https.lua"))() end
+end
 if package.loaded["ssl"] then return true end
 -- iOS can't load .so files, so its LÖVE build links LuaSec in and preloads ssl.core itself
 local static = package.preload["ssl.core"] ~= nil
@@ -120,9 +149,6 @@ end
 if cfg.sslPath or static then
 	if cfg.sslLua then
 		package.preload["ssl"] = function() return assert(loadstring(cfg.sslLua, "=ssl.lua"))() end
-	end
-	if cfg.httpsLua then
-		package.preload["ssl.https"] = function() return assert(loadstring(cfg.httpsLua, "=ssl/https.lua"))() end
 	end
 end
 return (pcall(require, "ssl"))

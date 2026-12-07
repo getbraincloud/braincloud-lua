@@ -53,11 +53,14 @@ function Stream:_startTls()
 		return false, "TLS needs the brainCloud native pack (ssl module)"
 	end
 	local cafile = Native.info().cafile
+	if not cafile then
+		return false, "no CA bundle (braincloud/native/cacert.pem or SSL_CERT_FILE): refusing TLS"
+	end
 	local conn, err = ssl.wrap(self._sock, {
 		mode = "client",
 		protocol = "any",
 		options = { "all", "no_sslv2", "no_sslv3", "no_tlsv1" },
-		verify = cafile and "peer" or "none",
+		verify = "peer",
 		cafile = cafile,
 	})
 	if not conn then
@@ -109,6 +112,11 @@ function Stream:update()
 	if self.state == "tls" then
 		local ok, err = self._sock:dohandshake()
 		if ok then
+			local matched, hostErr = require("ssl.hostcheck")(self._sock, self.host)
+			if not matched then
+				self:close()
+				return false, "tls " .. hostErr
+			end
 			self.state = "connected"
 		elseif err ~= "wantread" and err ~= "wantwrite" and err ~= "timeout" then
 			self:close()

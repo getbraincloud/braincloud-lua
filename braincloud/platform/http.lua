@@ -70,7 +70,14 @@ local function socketRequest(req)
 		if not ssl then
 			return 0, nil, "no HTTPS support: add the brainCloud native pack or use LÖVE 12"
 		end
+		if not cfg.cafile then
+			return 0, nil, "no CA bundle (braincloud/native/cacert.pem or SSL_CERT_FILE): refusing HTTPS"
+		end
 		http = require("ssl.https")
+		if not http.VERIFIES_HOST then
+			return 0, nil, "ssl.https is not the brainCloud build (no hostname check): refusing HTTPS"
+		end
+		http.CAFILE = cfg.cafile
 	else
 		http = require("socket.http")
 	end
@@ -89,7 +96,7 @@ local function socketRequest(req)
 	if isHttps then
 		params.protocol = "any"
 		params.options = { "all", "no_sslv2", "no_sslv3", "no_tlsv1" }
-		params.verify = cfg.cafile and "peer" or "none"
+		params.verify = "peer"
 		params.cafile = cfg.cafile
 	end
 	local ok, code, headers = http.request(params)
@@ -201,6 +208,7 @@ local function threadCfg()
 		cafile = i.cafile,
 		sslLua = i.sslLua,
 		httpsLua = i.httpsLua,
+		hostcheckLua = i.hostcheckLua,
 	}
 end
 

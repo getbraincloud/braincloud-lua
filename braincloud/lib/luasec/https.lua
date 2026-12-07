@@ -22,14 +22,16 @@ local _M = {
   _VERSION   = "1.3.2",
   _COPYRIGHT = "LuaSec 1.3.2 - Copyright (C) 2009-2023 PUC-Rio",
   PORT       = 443,
-  TIMEOUT    = 60
+  TIMEOUT    = 60,
+  VERIFIES_HOST = true, -- brainCloud: hostname check below
+  CAFILE     = nil,  -- brainCloud: default CA bundle; LuaSocket redirect hops get fresh params
 }
 
 -- TLS configuration
 local cfg = {
   protocol = "any",
   options  = {"all", "no_sslv2", "no_sslv3", "no_tlsv1"},
-  verify   = "none",
+  verify   = "peer", -- brainCloud: fail closed
 }
 
 --------------------------------------------------------------------
@@ -77,6 +79,7 @@ local function tcp(params)
    for k, v in pairs(cfg) do 
       params[k] = params[k] or v
    end
+   params.cafile = params.cafile or _M.CAFILE
    -- Force client mode
    params.mode = "client"
    -- 'create' function for LuaSocket
@@ -94,6 +97,10 @@ local function tcp(params)
          self.sock:sni(host)
          self.sock:settimeout(_M.TIMEOUT)
          try(self.sock:dohandshake())
+         -- brainCloud: LuaSec only validates the chain
+         if params.verify == "peer" then
+            try(require("ssl.hostcheck")(self.sock, host))
+         end
          reg(self)
          return 1
       end

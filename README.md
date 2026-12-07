@@ -113,6 +113,9 @@ ordered channels. See the CursorParty example in
 - **Web builds** need one extra file on the page; see [Web](#web-lovejs) below.
 - Inside a packaged `.love` or fused executable, LÖVE can't load native libraries directly,
   so the SDK copies them to the save directory on first run.
+- TLS always verifies the certificate chain and hostname, using `braincloud/native/cacert.pem`.
+  Without it (e.g. a LuaRocks install) the SDK uses `SSL_CERT_FILE` or the system CA bundle,
+  and refuses to connect if it finds neither.
 
 ## Web (love.js)
 

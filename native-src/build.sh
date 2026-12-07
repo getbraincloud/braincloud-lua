@@ -16,7 +16,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="${BC_NATIVE_WORK:-$ROOT/native-src/.work}"
 OUT="$ROOT/braincloud/native"
 
-OPENSSL_VERSION=3.3.2
+OPENSSL_VERSION=3.5.10
 LUASEC_TAG=v1.3.2
 LOVE_VERSION=11.5
 
@@ -50,10 +50,10 @@ build_macos() {
 	for arch in arm64 x86_64; do
 		local target=darwin64-$arch-cc
 		[ $arch = x86_64 ] && target=darwin64-x86_64-cc
-		openssl_build "$WORK/openssl-mac-$arch" "$target"
+		openssl_build "$WORK/openssl-${OPENSSL_VERSION}-mac-$arch" "$target"
 		(cd luasec/src && clang -arch $arch -mmacosx-version-min=10.13 -O2 -fPIC -shared -undefined dynamic_lookup -DWITH_LUASOCKET \
-			-I"$WORK/LuaJIT/src" -I"$WORK/openssl-mac-$arch/include" -I. -Iluasocket $LUASEC_SRC luasocket/usocket.c \
-			"$WORK/openssl-mac-$arch/lib/libssl.a" "$WORK/openssl-mac-$arch/lib/libcrypto.a" -o "$WORK/ssl-$arch.so")
+			-I"$WORK/LuaJIT/src" -I"$WORK/openssl-${OPENSSL_VERSION}-mac-$arch/include" -I. -Iluasocket $LUASEC_SRC luasocket/usocket.c \
+			"$WORK/openssl-${OPENSSL_VERSION}-mac-$arch/lib/libssl.a" "$WORK/openssl-${OPENSSL_VERSION}-mac-$arch/lib/libcrypto.a" -o "$WORK/ssl-$arch.so")
 		libs+=("$WORK/ssl-$arch.so")
 	done
 	mkdir -p "$OUT/macos"
@@ -73,16 +73,16 @@ build_linux() {
 		export DEBIAN_FRONTEND=noninteractive
 		apt-get update -qq >/dev/null && apt-get install -y -qq build-essential perl cmake libcurl4-openssl-dev >/dev/null
 		cd /work
-		if [ ! -f openssl-linux-x64/lib/libssl.a ]; then
+		if [ ! -f openssl-${OPENSSL_VERSION}-linux-x64/lib/libssl.a ]; then
 			rm -rf ob && cp -R openssl-$OPENSSL_VERSION ob && cd ob
-			./Configure linux-x86_64 no-shared no-tests no-docs -fPIC --prefix=/work/openssl-linux-x64 --libdir=lib >/dev/null && make -j8 >/dev/null && make install_sw >/dev/null
+			./Configure linux-x86_64 no-shared no-tests no-docs -fPIC --prefix=/work/openssl-${OPENSSL_VERSION}-linux-x64 --libdir=lib >/dev/null && make -j8 >/dev/null && make install_sw >/dev/null
 			cd /work
 		fi
 		cd luasec/src
-		gcc -O2 -fPIC -shared -DWITH_LUASOCKET -I/work/LuaJIT/src -I/work/openssl-linux-x64/include -I. -Iluasocket $LUASEC_SRC luasocket/usocket.c \
-			/work/openssl-linux-x64/lib/libssl.a /work/openssl-linux-x64/lib/libcrypto.a -ldl -lpthread -o /out/ssl.so
+		gcc -O2 -fPIC -shared -DWITH_LUASOCKET -I/work/LuaJIT/src -I/work/openssl-${OPENSSL_VERSION}-linux-x64/include -I. -Iluasocket $LUASEC_SRC luasocket/usocket.c \
+			/work/openssl-${OPENSSL_VERSION}-linux-x64/lib/libssl.a /work/openssl-${OPENSSL_VERSION}-linux-x64/lib/libcrypto.a -ldl -lpthread -o /out/ssl.so
 		cd /work
-		cmake -S lua-https -B https-linux -DCMAKE_BUILD_TYPE=Release -DLUAJIT_INCLUDE_DIR=/work/LuaJIT/src -DLUAJIT_LIBRARY=/usr/lib/x86_64-linux-gnu/libc.so -DOPENSSL_ROOT_DIR=/work/openssl-linux-x64 >/dev/null
+		rm -rf https-linux && cmake -S lua-https -B https-linux -DCMAKE_BUILD_TYPE=Release -DLUAJIT_INCLUDE_DIR=/work/LuaJIT/src -DLUAJIT_LIBRARY=/usr/lib/x86_64-linux-gnu/libc.so -DOPENSSL_ROOT_DIR=/work/openssl-${OPENSSL_VERSION}-linux-x64 >/dev/null
 		cmake --build https-linux -j8 >/dev/null
 		cp https-linux/src/https.so /out/https.so
 		strip --strip-unneeded /out/ssl.so /out/https.so
@@ -95,15 +95,15 @@ build_windows() {
 	local loveZip="$WORK/love-$LOVE_VERSION-win64.zip"
 	[ -f "$loveZip" ] || curl -sL -o "$loveZip" "https://github.com/love2d/love/releases/download/$LOVE_VERSION/love-$LOVE_VERSION-win64.zip"
 	[ -f "$WORK/lua51.dll" ] || unzip -q -j -o "$loveZip" "*/lua51.dll" -d "$WORK"
-	if [ ! -f "$WORK/openssl-win-x64/lib/libssl.a" ]; then
+	if [ ! -f "$WORK/openssl-${OPENSSL_VERSION}-win-x64/lib/libssl.a" ]; then
 		rm -rf ow && cp -R openssl-$OPENSSL_VERSION ow
-		(cd ow && ./Configure mingw64 no-shared no-tests no-docs --cross-compile-prefix=$cross- --prefix="$WORK/openssl-win-x64" --libdir=lib >/dev/null && make -j8 >/dev/null && make install_sw >/dev/null)
+		(cd ow && ./Configure mingw64 no-shared no-tests no-docs --cross-compile-prefix=$cross- --prefix="$WORK/openssl-${OPENSSL_VERSION}-win-x64" --libdir=lib >/dev/null && make -j8 >/dev/null && make install_sw >/dev/null)
 	fi
 	mkdir -p "$OUT/windows-x64"
 	# links LÖVE's own lua51.dll, so the module shares the game's Lua state
 	(cd luasec/src && $cross-gcc -O2 -shared -DWITH_LUASOCKET -DLUASOCKET_INET_PTON -D_WIN32_WINNT=0x0601 \
-		-I"$WORK/LuaJIT/src" -I"$WORK/openssl-win-x64/include" -I. -Iluasocket $LUASEC_SRC luasocket/wsocket.c \
-		"$WORK/openssl-win-x64/lib/libssl.a" "$WORK/openssl-win-x64/lib/libcrypto.a" "$WORK/lua51.dll" \
+		-I"$WORK/LuaJIT/src" -I"$WORK/openssl-${OPENSSL_VERSION}-win-x64/include" -I. -Iluasocket $LUASEC_SRC luasocket/wsocket.c \
+		"$WORK/openssl-${OPENSSL_VERSION}-win-x64/lib/libssl.a" "$WORK/openssl-${OPENSSL_VERSION}-win-x64/lib/libcrypto.a" "$WORK/lua51.dll" \
 		-lws2_32 -lcrypt32 -luser32 -ladvapi32 -static-libgcc -o "$OUT/windows-x64/ssl.dll")
 	$cross-strip --strip-unneeded "$OUT/windows-x64/ssl.dll"
 	echo "windows-x64: built"
@@ -126,12 +126,12 @@ build_ios() {
 	export IPHONEOS_DEPLOYMENT_TARGET=$IOS_MIN
 	local lib="$ROOT/platforms/ios/lib"
 	mkdir -p "$lib/iphoneos" "$lib/iphonesimulator"
-	openssl_build "$WORK/openssl-ios-arm64" ios64-xcrun no-async
-	luasec_ios iphoneos arm64 "$WORK/openssl-ios-arm64" "$WORK/libbcssl-iphoneos.a"
+	openssl_build "$WORK/openssl-${OPENSSL_VERSION}-ios-arm64" ios64-xcrun no-async
+	luasec_ios iphoneos arm64 "$WORK/openssl-${OPENSSL_VERSION}-ios-arm64" "$WORK/libbcssl-iphoneos.a"
 	local sims=()
 	for arch in arm64 x86_64; do
-		openssl_build "$WORK/openssl-iossim-$arch" iossimulator-$arch-xcrun no-async
-		luasec_ios iphonesimulator $arch "$WORK/openssl-iossim-$arch" "$WORK/libbcssl-sim-$arch.a"
+		openssl_build "$WORK/openssl-${OPENSSL_VERSION}-iossim-$arch" iossimulator-$arch-xcrun no-async
+		luasec_ios iphonesimulator $arch "$WORK/openssl-${OPENSSL_VERSION}-iossim-$arch" "$WORK/libbcssl-sim-$arch.a"
 		sims+=("$WORK/libbcssl-sim-$arch.a")
 	done
 	strip -S -o "$lib/iphoneos/libbcssl.a" "$WORK/libbcssl-iphoneos.a"
@@ -148,12 +148,12 @@ build_android() {
 	local apk="$WORK/love-$LOVE_VERSION-android.apk"
 	[ -f "$apk" ] || curl -sL -o "$apk" "https://github.com/love2d/love/releases/download/$LOVE_VERSION/love-$LOVE_VERSION-android.apk"
 	unzip -q -o -j "$apk" "lib/arm64-v8a/liblove.so" -d "$WORK/love-android-arm64"
-	(export ANDROID_NDK_ROOT="$ndk" PATH="$tc:$PATH"; openssl_build "$WORK/openssl-android-arm64" android-arm64)
+	(export ANDROID_NDK_ROOT="$ndk" PATH="$tc:$PATH"; openssl_build "$WORK/openssl-${OPENSSL_VERSION}-android-arm64" android-arm64)
 	mkdir -p "$OUT/android-arm64"
 	(cd luasec/src && "$tc/aarch64-linux-android$ANDROID_API-clang" -O2 -fPIC -shared -DWITH_LUASOCKET -Wno-deprecated-declarations \
-		-DluaL_setfuncs=bc_luaL_setfuncs -I"$WORK/LuaJIT/src" -I"$WORK/openssl-android-arm64/include" -I. -Iluasocket \
+		-DluaL_setfuncs=bc_luaL_setfuncs -I"$WORK/LuaJIT/src" -I"$WORK/openssl-${OPENSSL_VERSION}-android-arm64/include" -I. -Iluasocket \
 		$LUASEC_SRC luasocket/usocket.c "$ROOT/native-src/compat/setfuncs.c" \
-		"$WORK/openssl-android-arm64/lib/libssl.a" "$WORK/openssl-android-arm64/lib/libcrypto.a" \
+		"$WORK/openssl-${OPENSSL_VERSION}-android-arm64/lib/libssl.a" "$WORK/openssl-${OPENSSL_VERSION}-android-arm64/lib/libcrypto.a" \
 		-L"$WORK/love-android-arm64" -llove -o "$OUT/android-arm64/ssl.so")
 	"$tc/llvm-strip" --strip-unneeded "$OUT/android-arm64/ssl.so"
 	echo "android-arm64: built"
