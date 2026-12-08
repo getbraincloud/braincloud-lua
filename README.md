@@ -80,22 +80,90 @@ Lobby, chat, presence, messaging and event callbacks: `registerRTTLobbyCallback`
 
 ### Relay multiplayer
 
-Join a lobby, wait for `ROOM_READY` on the lobby callback, then connect:
+Join a lobby, wait for `ROOM_READY` on the lobby callback, then connect from it:
 
 ```lua
 bc.relay:registerRelayCallback(function(netId, data) end)
-bc.relay:connect(bc.relay.ConnectionType.UDP, {
-	host = room.connectData.address,
-	port = room.connectData.ports.udp,
-	passcode = room.passcode,
-	lobbyId = room.lobbyId,
-}, onConnected, onFailed)
+-- room is ROOM_READY's data; picks the port (or secureUrl, or a direct connection) for you
+bc.relay:connectFromRoomReady(bc.relay.ConnectionType.UDP, false, room, onConnected, onFailed)
 bc.relay:sendToAll("hello", true, false, bc.relay.CHANNEL_HIGH_PRIORITY_1)
 ```
 
 WebSocket (`ws`, with `ssl = true` for wss), TCP and UDP are supported, with reliable and
-ordered channels. See the CursorParty example in
+ordered channels. `connect(type, { host, port, passcode, lobbyId }, ...)` still works when you
+pick the address yourself; `tryGetConnectOptionsFromRoomReady` shows what `connectFromRoomReady`
+would use. See the CursorParty example in
 [lua-examples](https://github.com/getbraincloud/lua-examples) for a full lobby → relay game.
+
+### Direct connect
+
+With lobby **direct connect**, the players in a small relay lobby connect to each other peer to
+peer instead of through a relay server. Opt in once after initializing:
+
+```lua
+bc.relay:enableDirectConnect(true)
+```
+
+While it's on, each RTT connection runs a quick network test and tells brainCloud whether this
+player can connect directly (never its address). A lobby whose type allows direct connect, and
+whose members can all connect directly, then sends a `ROOM_READY` with `connectData.type =
+"direct"`, and `connectFromRoomReady` connects peer to peer (`isDirect()` is true,
+`getConnectionType()` is `"direct"`). If any step fails, the lobby falls back to its relay
+server without your game seeing the attempt. Your relay code doesn't change: `send`,
+`sendToPlayers`, `sendToAll`, channels, reliable/ordered, and the `CONNECT`, `DISCONNECT`,
+`MIGRATE_OWNER` and `END_MATCH` system messages all work as with a relay server.
+
+- **Platforms:** LÖVE desktop, iOS and Android, and plain LuaJIT (LuaSocket UDP). The web build
+  has no UDP, so direct connect stays off there.
+- **Local addresses:** `setDirectConnectLocalAddresses(true)` lets two players behind the same
+  router connect. On by default, except on iOS, where it may trigger the local network
+  permission prompt (`NSLocalNetworkUsageDescription`).
+- **Resuming:** `resumeDirect()` retries peers that went quiet, using the match's keys. A player
+  who left mid-match can `connectFromRoomReady` with the same `ROOM_READY` again within 60
+  seconds, unless the match has ended.
+- **Progress:** `enableDirectStatus(true)` sends `DIRECT_STATUS` to the relay system callback:
+  the stage (`Gathering`, `Punching`, `Reached`, `Failed`, `Connected`) and each peer's state,
+  round trip and silence. It never includes addresses. Register the system callback before
+  `ROOM_READY` to see the attempt.
+
+Direct connect shares IP addresses with the other members of the lobby, so you may want to tie
+it to a player setting.
+
+#### Encryption and export compliance
+
+Direct traffic is always protected, in one of two ways:
+
+| Mode | What it protects against | Included in the SDK |
+| --- | --- | --- |
+| **Authenticated** (`hmac-sha256`) | No one can forge, change or replay a player's packets, but anyone on the network path can read them, as they can with relay traffic sent over plain UDP | Always |
+| **Encrypted** (`chacha20-poly1305`) | The same, and the packets cannot be read | Only if you add it (below) |
+
+brainCloud uses encryption when every member of the lobby can, and authentication otherwise. A
+lobby type can require encryption (**Design > Multiplayer > Lobbies**, the lobby type's **Direct
+Connect** tab, **Require encryption**); a lobby of that type whose members can't all encrypt uses
+its relay server instead.
+
+**Turning encryption on.** The SDK's `braincloud/` folder contains no encryption code. To add
+it, copy `extras/direct-encryption/chacha20poly1305.lua` into your game's
+`braincloud/direct/` folder. LÖVE has no system ChaCha20-Poly1305 to call, so this is a Lua
+implementation (RFC 8439). Until you add it, the SDK logs once that direct traffic is
+authenticated only.
+
+**App store export compliance.** App stores ask whether your app uses encryption:
+
+- **Without the file**, direct connect uses cryptography only to authenticate packets and to
+  derive the keys for that (HMAC-SHA256 and HKDF-SHA256). Under US and EU export rules,
+  cryptography limited to authentication and data integrity is generally not treated as
+  encryption, and Apple's questionnaire lists encryption "limited to authentication" among its
+  exemptions.
+- **With the file**, your game contains a standard encryption algorithm (ChaCha20-Poly1305)
+  implemented in the game rather than taken from the operating system. Check what the stores you
+  publish in ask about that.
+
+The rest of your game matters too (TLS for brainCloud's HTTPS and WebSockets, other plugins and
+SDKs). **This is not legal advice**: check Apple's
+[Complying with Encryption Export Regulations](https://developer.apple.com/documentation/security/complying-with-encryption-export-regulations)
+and the requirements of the other stores you publish in.
 
 ## Platform notes
 
@@ -206,6 +274,7 @@ on phones, or the game follows the device's rotation.
 ```sh
 BC_TEST_IDS=path/to/test_ids.txt luajit tests/run.lua [Leaderboard,Relay] [-t testName]
 tests/love/run.sh path/to/test_ids.txt   # the same flows inside LÖVE
+luajit tests/direct/run.lua [filter]     # direct connect, offline: C# test vectors, STUN, loopback mesh
 ```
 
 ## License

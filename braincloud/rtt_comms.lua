@@ -4,6 +4,7 @@
 local ROOT = (...):match("^(.*)%.[^%.]+$")
 local json = require(ROOT .. ".lib.json")
 local WebSocket = require(ROOT .. ".net.websocket")
+local Connector = require(ROOT .. ".direct.connector")
 
 local RTTComms = {}
 RTTComms.__index = RTTComms
@@ -76,7 +77,19 @@ local function pickEndpoint(endpoints)
 	return plain
 end
 
+-- The server drops the network report with the connection; an attempt in progress can't report
+function RTTComms:_directDisconnected()
+	local c = self.client
+	if c.directProbe then
+		c.directProbe:onRttDisconnected()
+	end
+	if c.directConnector then
+		c.directConnector:onRttDisconnected()
+	end
+end
+
 function RTTComms:_failConnect(message)
+	self:_directDisconnected()
 	self._status = Status.DISCONNECTED
 	local cb = self._connectCallback
 	self._connectCallback = nil
@@ -116,6 +129,10 @@ function RTTComms:enableRTT(success, failure)
 		if not ok then
 			self:_failConnect(result and result.status_message or "requestClientConnection failed")
 			return
+		end
+		-- Present only when direct connect is available to this app
+		if self.client.directProbe then
+			self.client.directProbe:setStunSection(result.data.stun)
 		end
 		local ep = pickEndpoint(result.data.endpoints)
 		if not ep then
@@ -188,10 +205,11 @@ end
 function RTTComms:_onMessage(text)
 	local ok, msg = pcall(json.decode, text)
 	if not ok or type(msg) ~= "table" then
-		self:_log("bad message", text)
+		self:_log("bad message", Connector.redactForLog(text))
 		return
 	end
-	self:_log("RECV", text)
+	-- Pair keys and other players' addresses have no place in a log
+	self:_log("RECV", Connector.redactForLog(text))
 	if msg.service == "rtt" then
 		if msg.operation == "CONNECT" then
 			self.connectionId = msg.data and msg.data.cxId
@@ -199,6 +217,9 @@ function RTTComms:_onMessage(text)
 			self._lastHeartbeat = self.client.platform.now()
 			self._status = Status.CONNECTED
 			self._connectMessage = msg
+			if self.client.directProbe then
+				self.client.directProbe:onRttConnected()
+			end
 			local cb = self._connectCallback
 			if cb and cb.success then
 				cb.success(msg)
@@ -206,6 +227,11 @@ function RTTComms:_onMessage(text)
 		elseif msg.operation == "DISCONNECT" then
 			self._disconnectReason = msg.data
 		end
+		return
+	end
+	-- Direct connect events go to the library first; peers' addresses never reach the game
+	local connector = self.client.directConnector
+	if connector and connector:filterEvent(msg) then
 		return
 	end
 	local cb = self.callbacks[msg.service]
@@ -221,6 +247,8 @@ function RTTComms:_onClosed(why)
 		return
 	end
 	local wasConnected = self._status == Status.CONNECTED
+	-- Before the failure callback, which may turn direct connect off: the report is already gone
+	self:_directDisconnected()
 	self.socket = nil
 	self.connectionId = nil
 	local reason = self._disconnectReason and json.encode(self._disconnectReason) or why
@@ -239,6 +267,7 @@ function RTTComms:disableRTT()
 		return
 	end
 	self._status = Status.DISCONNECTING
+	self:_directDisconnected()
 	if self.socket then
 		self.socket:close()
 		self.socket = nil

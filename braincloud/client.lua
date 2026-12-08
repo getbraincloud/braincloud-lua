@@ -148,6 +148,10 @@ function Client.new(appId, secretOrProfile, appVersion, serverUrl, debug, wrappe
 	local RelayComms = require(ROOT .. ".relay_comms")
 	self.brainCloudRttComms = RTTComms.new(self)
 	self.brainCloudRelayComms = RelayComms.new(self)
+	local NatProbe = require(ROOT .. ".direct.nat_probe")
+	local Connector = require(ROOT .. ".direct.connector")
+	self.directProbe = NatProbe.new(self)
+	self.directConnector = Connector.new(self, self.directProbe)
 
 	self.reasonCodes = ReasonCodes
 
@@ -910,6 +914,8 @@ function Client:update()
 	self:_updateHeartBeat(now)
 
 	self.brainCloudRttComms:update(now)
+	self.directProbe:update()
+	self.directConnector:update()
 	self.brainCloudRelayComms:update(now)
 	if self.lobby and self.lobby.update then
 		self.lobby:update(now)
