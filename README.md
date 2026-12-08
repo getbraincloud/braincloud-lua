@@ -109,12 +109,14 @@ player can connect directly (never its address). A lobby whose type allows direc
 whose members can all connect directly, then sends a `ROOM_READY` with `connectData.type =
 "direct"`, and `connectFromRoomReady` connects peer to peer (`isDirect()` is true,
 `getConnectionType()` is `"direct"`). If any step fails, the lobby falls back to its relay
-server without your game seeing the attempt. Your relay code doesn't change: `send`,
+server and `connectFromRoomReady` connects there; there's nothing extra to handle. (The lobby
+callback still sees `DIRECT_CONNECT` and `DIRECT_CONNECT_FAILED`, without their keys or
+addresses, if you want to show progress.) Your relay code doesn't change: `send`,
 `sendToPlayers`, `sendToAll`, channels, reliable/ordered, and the `CONNECT`, `DISCONNECT`,
 `MIGRATE_OWNER` and `END_MATCH` system messages all work as with a relay server.
 
-- **Platforms:** LÖVE desktop, iOS and Android, and plain LuaJIT (LuaSocket UDP). The web build
-  has no UDP, so direct connect stays off there.
+- **Platforms:** LÖVE desktop and plain LuaJIT (LuaSocket UDP). iOS and Android are not tested
+  yet. The web build has no UDP, so direct connect stays off there.
 - **Local addresses:** `setDirectConnectLocalAddresses(true)` lets two players behind the same
   router connect. On by default, except on iOS, where it may trigger the local network
   permission prompt (`NSLocalNetworkUsageDescription`).
@@ -143,8 +145,8 @@ lobby type can require encryption (**Design > Multiplayer > Lobbies**, the lobby
 Connect** tab, **Require encryption**); a lobby of that type whose members can't all encrypt uses
 its relay server instead.
 
-**Turning encryption on.** The SDK's `braincloud/` folder contains no encryption code. To add
-it, copy `extras/direct-encryption/chacha20poly1305.lua` into your game's
+**Turning encryption on.** Direct connect ships with no encryption code of its own (the native
+pack's OpenSSL is for TLS, not used for direct traffic). To add it, copy `extras/direct-encryption/chacha20poly1305.lua` into your game's
 `braincloud/direct/` folder. LÖVE has no system ChaCha20-Poly1305 to call, so this is a Lua
 implementation (RFC 8439). Until you add it, the SDK logs once that direct traffic is
 authenticated only.
