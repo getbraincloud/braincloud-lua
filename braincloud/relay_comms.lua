@@ -8,6 +8,7 @@ local Platform = require(ROOT .. ".platform.core")
 local WebSocket = require(ROOT .. ".net.websocket")
 local Stream = require(ROOT .. ".net.stream")
 local Web = require(ROOT .. ".platform.web")
+local Mesh = require(ROOT .. ".direct.mesh")
 
 local RelayComms = {}
 RelayComms.__index = RelayComms
@@ -95,11 +96,19 @@ local function encodePlayerMask(playerMask)
 	return table.concat(out)
 end
 
+local DIRECT_STATUS_CHECK_MS = 100
+local DIRECT_STATUS_REFRESH_MS = 1000
+
+local function nowMs()
+	return Platform.now() * 1000
+end
+
 function RelayComms.new(client)
 	local self = setmetatable({}, RelayComms)
 	self.client = client
 	self._debugEnabled = false
 	self._pingInterval = 1
+	self._directStatusEnabled = false
 	self:_reset()
 	return self
 end
@@ -139,6 +148,23 @@ function RelayComms:isConnected()
 	return self._isConnected
 end
 
+--- "ws", "tcp", "udp" or "direct" while connecting or connected; "invalid" otherwise.
+function RelayComms:getConnectionType()
+	if self._socket or self._mesh or self._isConnected then
+		return self._connectionType or "invalid"
+	end
+	return "invalid"
+end
+
+function RelayComms:isDirect()
+	return self._mesh ~= nil and self._connectionType == "direct"
+end
+
+--- The running direct mesh, or nil.
+function RelayComms:getMesh()
+	return self._mesh
+end
+
 function RelayComms:getPing()
 	return self._ping
 end
@@ -152,6 +178,9 @@ function RelayComms:setPingInterval(seconds)
 		seconds = seconds / 1000
 	end
 	self._pingInterval = seconds
+	if self._mesh then
+		self._mesh.pingIntervalMs = seconds * 1000
+	end
 end
 
 function RelayComms:getOwnerProfileId()
@@ -188,6 +217,8 @@ end
 
 function RelayComms:registerSystemCallback(fn)
 	self._systemCallback = fn
+	-- Resend the current DIRECT_STATUS next update
+	self._lastDirectStatusKey = nil
 end
 
 function RelayComms:deregisterSystemCallback()
@@ -204,11 +235,15 @@ function RelayComms:connect(connectionType, options, success, failure)
 		self:_queueError("Relay: Connect called before calling authentication request.")
 		return
 	end
+	if connectionType == "direct" then
+		self:_connectDirect(options)
+		return
+	end
 	if not (options and options.host and options.port and options.passcode and options.lobbyId) then
 		self:_queueError("Relay: Invalid connect options (need host, port, passcode, lobbyId)")
 		return
 	end
-	if self._socket or self._isSocketConnected then
+	if self._socket or self._isSocketConnected or self._mesh then
 		self:_socketCleanup()
 	end
 	self:_reset()
@@ -270,6 +305,87 @@ function RelayComms:connect(connectionType, options, success, failure)
 	end
 end
 
+-- Takes over the socket, keys and peers of the lobby's direct connect attempt (or a left match); no server
+function RelayComms:_connectDirect(options)
+	local lobbyId = options and options.lobbyId
+	-- Connecting again to a lobby whose direct connection is open: it carries on with the new callbacks
+	if self._mesh and self._mesh.lobbyId == lobbyId then
+		return
+	end
+	if self._mesh then
+		-- Peers have heard from it: tell them it's leaving rather than let them time it out
+		self._mesh:sendDisconnect()
+		self._mesh:closeNow()
+		self._mesh = nil
+	end
+	if self._socket or self._isSocketConnected then
+		self:_socketCleanup()
+	end
+	self._events = {}
+	self:_reset()
+	self._endMatchRequested = false
+	self._connectionType = "direct"
+	self._options = options or {}
+
+	local connector = self.client.directConnector
+	local connection = self.takeDirectConnectionForTests and self.takeDirectConnectionForTests(lobbyId)
+		or (connector and connector:takeConnection(lobbyId))
+	if not connection and self._resumeTicket and self._resumeTicket.lobbyId == lobbyId then
+		-- Resume a left match: own socket and keys, no new attempt
+		connection = self._resumeTicket
+		self._resumeTicket = nil
+	else
+		self:_discardResumeTicket()
+	end
+	if not connection then
+		self._connectionType = nil
+		self:_queueError("Relay: no direct connection for lobby " .. tostring(lobbyId or "(none)") ..
+			": the lobby's direct connect attempt did not succeed, its ROOM_READY has not arrived, or the connection was already used")
+		return
+	end
+	self._cxId = self.cxIdForTests or self.client.rttService:getRTTConnectionId()
+	self._mesh = Mesh.new(connection, self._cxId, {
+		onSystem = function(msg)
+			self:_queue({ type = "meshSystem", message = msg })
+		end,
+		onRelay = function(netId, packet)
+			self:_queue({ type = "relay", netId = netId, data = packet:sub(10) })
+		end,
+	}, self.client, self.lobbyCallsForTests)
+	self._mesh.pingIntervalMs = self._pingInterval * 1000
+	self._mesh:start(nowMs())
+end
+
+--- Retries peers lost to silence with this match's keys. False outside a running direct match.
+function RelayComms:resumeDirect()
+	return self._mesh ~= nil and self._mesh:resume(nowMs())
+end
+
+function RelayComms:_keepResumeTicket(mesh)
+	if not mesh.resumeTicket then
+		return
+	end
+	self:_discardResumeTicket()
+	self._resumeTicket = mesh.resumeTicket
+	self._resumeTicketAtMs = nowMs()
+	self._resumeKeepMappingMs = self._resumeTicketAtMs
+end
+
+function RelayComms:_discardResumeTicket()
+	local t = self._resumeTicket
+	if not t then
+		return
+	end
+	pcall(t.udp.close, t.udp)
+	t.session:clear()
+	self._resumeTicket = nil
+end
+
+--- Lobby of a resumable left match, or nil.
+function RelayComms:getResumableDirectLobbyId()
+	return self._resumeTicket and self._resumeTicket.lobbyId or nil
+end
+
 function RelayComms:_buildConnectionRequest()
 	self._cxId = self.client.rttService:getRTTConnectionId()
 	return {
@@ -298,19 +414,55 @@ function RelayComms:_onSocketLost(message)
 end
 
 function RelayComms:endMatch(jsonPayload)
+	if self._mesh then
+		if not self._isConnected then
+			return
+		end
+		-- The mesh raises END_MATCH locally too, as the relay echoes it
+		local refusal = self._mesh:endMatch(jsonPayload or {}, nowMs())
+		if refusal and refusal:sub(1, #Mesh.END_MATCH_TOO_BIG) == Mesh.END_MATCH_TOO_BIG then
+			self._mesh:sendDisconnect()
+			self:_socketCleanup()
+			self:_queueError("Relay: EndMatch not sent: " .. refusal)
+			return
+		end
+		if refusal then
+			-- Ignored, as the relay ignores END_MATCH from a non-owner
+			self:_log("EndMatch ignored: " .. refusal)
+		end
+		self._endMatchRequested = true
+		return
+	end
 	if self._isSocketConnected then
 		self:_sendText(CL2RS_ENDMATCH, json.encode(jsonPayload or {}))
 	end
 end
 
 function RelayComms:disconnect()
-	if self._isSocketConnected then
+	if self._mesh then
+		self._mesh:sendDisconnect()
+	elseif self._isSocketConnected then
 		self:_sendText(CL2RS_DISCONNECT, "")
 	end
 	self:_socketCleanup()
 end
 
 function RelayComms:_socketCleanup()
+	local mesh = self._mesh
+	if mesh then
+		self._mesh = nil
+		-- If the match just ended, update finishes delivering END_MATCH
+		if self._closingMesh then
+			self._closingMesh:closeNow()
+			self._closingMesh = nil
+		end
+		-- Mid-match: keep what a resume needs
+		if mesh:close(nowMs(), true) then
+			self._closingMesh = mesh
+		else
+			self:_keepResumeTicket(mesh)
+		end
+	end
 	local s = self._socket
 	self._socket = nil
 	if s then
@@ -361,8 +513,16 @@ function RelayComms:sendRelay(data, playerMask, reliable, ordered, channel)
 	data = type(data) == "table" and json.encode(data) or tostring(data)
 	channel = channel or 0
 	if #data > MAX_PACKET_SIZE then
+		if self._mesh then
+			-- Tell the other players this one is leaving, rather than let them time it out
+			self._mesh:sendDisconnect()
+		end
 		self:_socketCleanup()
 		self:_queueError("Relay Error: Packet is too big " .. #data .. " > max " .. MAX_PACKET_SIZE)
+		return
+	end
+	if self._mesh then
+		self._mesh:sendRelay(data, playerMask, reliable, ordered, channel, nowMs())
 		return
 	end
 
@@ -475,7 +635,14 @@ function RelayComms:_onRSMG(data)
 	if not ok or type(msg) ~= "table" then
 		return
 	end
+	for _, e in ipairs(self:_applySystem(msg)) do
+		self:_queue(e)
+	end
+end
 
+-- A system message from the relay or the direct mesh: updates net ids and owner. Returns the events it raises.
+function RelayComms:_applySystem(msg)
+	local out = {}
 	local op = msg.op
 	if op == "CONNECT" or op == "NET_ID" then
 		local netId, cxId = msg.netId, msg.cxId
@@ -496,9 +663,11 @@ function RelayComms:_onRSMG(data)
 			self._ownerCxId = msg.ownerCxId or ""
 			self._ownerProfileId = profileIdFromCxId(self._ownerCxId)
 			self._lastPingTime = Platform.now()
-			self._isConnected = true
-			self._resendConnectRequest = false
-			self:_queue({ type = "connect", message = msg })
+			if not self._isConnected then
+				self._isConnected = true
+				self._resendConnectRequest = false
+				out[#out + 1] = { type = "connect", message = msg }
+			end
 		end
 	elseif op == "MIGRATE_OWNER" then
 		self._ownerCxId = msg.cxId or ""
@@ -506,17 +675,19 @@ function RelayComms:_onRSMG(data)
 	elseif op == "DISCONNECT" then
 		if msg.cxId == self._cxId then
 			self:_socketCleanup()
-			self:_queueError("Relay: Disconnected by server")
-			return
+			self:_log("Relay: Disconnected by server")
+			out[#out + 1] = { type = "error", message = "Relay: Disconnected by server" }
+			return out
 		end
 	elseif op == "END_MATCH" then
 		self._endMatchRequested = true
-		self:_queue({ type = "system", message = msg })
+		out[#out + 1] = { type = "system", message = msg }
 		self:_socketCleanup()
-		return
+		return out
 	end
 
-	self:_queue({ type = "system", message = msg })
+	out[#out + 1] = { type = "system", message = msg }
+	return out
 end
 
 function RelayComms:_onRelay(data)
@@ -655,6 +826,26 @@ function RelayComms:_pump()
 end
 
 function RelayComms:update(now)
+	local ms = now * 1000
+	self:_updateDirectStatus(ms)
+	-- A direct connection that has ended, still delivering END_MATCH
+	if self._closingMesh and not self._closingMesh:updateClosing(ms) then
+		self:_keepResumeTicket(self._closingMesh)
+		self._closingMesh = nil
+	end
+	if self._resumeTicket and ms - self._resumeTicketAtMs > (self.resumeWindowMsForTests or Mesh.RESUME_WINDOW_MS) then
+		self:_discardResumeTicket()
+	end
+	if self._resumeTicket then
+		self:_keepResumeMappings(ms)
+	end
+	if self._mesh then
+		self._mesh:update(ms)
+		local rt = self._mesh and self._mesh:roundTripMs() or -1
+		if rt >= 0 then
+			self._ping = math.min(999, rt)
+		end
+	end
 	if self._socket then
 		self:_pump()
 	end
@@ -693,6 +884,19 @@ function RelayComms:update(now)
 	end
 	self._events = {}
 	for _, e in ipairs(events) do
+		if e.type == "meshSystem" then
+			-- Fired in place, so a peer's CONNECT reaches the game before its data
+			for _, follow in ipairs(self:_applySystem(e.message)) do
+				self:_fire(follow)
+			end
+		else
+			self:_fire(e)
+		end
+	end
+end
+
+function RelayComms:_fire(e)
+	do
 		local ok, err = true, nil
 		if e.type == "connect" then
 			if self._connectSuccess then
@@ -715,6 +919,101 @@ function RelayComms:update(now)
 			Platform.log("relay callback error: " .. tostring(err))
 		end
 	end
+end
+
+-- Keeps the kept socket's router mapping open while resumable
+function RelayComms:_keepResumeMappings(ms)
+	local Connector = require(ROOT .. ".direct.connector")
+	if ms - self._resumeKeepMappingMs < (self.keepMappingMsForTests or Connector.KEEP_MAPPING_MS) then
+		return
+	end
+	self._resumeKeepMappingMs = ms
+	for _, peer in ipairs(self._resumeTicket.peers) do
+		Mesh.sendKeepMapping(self._resumeTicket.udp, peer.address)
+	end
+end
+
+-- DIRECT_STATUS
+
+function RelayComms:setDirectStatusEnabled(enabled)
+	self._directStatusEnabled = enabled == true
+	self._lastDirectStatusKey = nil
+end
+
+function RelayComms:isDirectStatusEnabled()
+	return self._directStatusEnabled
+end
+
+--- Snapshot for DIRECT_STATUS; never holds addresses.
+function RelayComms:buildDirectStatus(ms)
+	ms = ms or nowMs()
+	local probe = self.client.directProbe
+	local status = {
+		op = "DIRECT_STATUS",
+		enabled = probe ~= nil and probe.enabled,
+		networkTest = probe and probe.state or "None",
+		udp = false,
+		stage = "None",
+		msLeft = -1,
+	}
+	if probe and probe.lastReport then
+		status.natMapping = probe.lastReport.mapping
+		status.udp = probe.lastReport.udp == true
+	end
+	local peers = {}
+	local mesh = self._mesh
+	if mesh then
+		status.stage = "Connected"
+		status.lobbyId = mesh.lobbyId
+		status.lastEvent = mesh.lastNote
+		for _, p in ipairs(mesh:peerStatuses(ms)) do
+			peers[#peers + 1] = p
+		end
+	else
+		local c = self.client.directConnector
+		if c then
+			status.stage = c.state == "Connected" and "Reached" or c.state
+			status.lobbyId = c.lobbyId
+			status.lastEvent = c.lastNote
+			status.msLeft = c:msLeft()
+			for _, p in pairs(c.peers) do
+				peers[#peers + 1] = { cxId = p.cxId, netId = p.netId, state = p.reached and "reached" or "punching",
+					rttMs = p.reached and p.roundTripMs or -1, silentMs = -1 }
+			end
+			table.sort(peers, function(a, b)
+				return a.netId < b.netId
+			end)
+		end
+	end
+	for _, p in ipairs(peers) do
+		p.profileId = Mesh.profileIdOf(p.cxId)
+	end
+	status.peers = json.array(peers)
+	return status
+end
+
+-- DIRECT_STATUS on change, or each second while timers move
+function RelayComms:_updateDirectStatus(ms)
+	if not self._systemCallback or not self._directStatusEnabled then
+		return
+	end
+	if self._lastDirectStatusKey and ms - (self._lastDirectStatusCheckMs or 0) < DIRECT_STATUS_CHECK_MS then
+		return
+	end
+	self._lastDirectStatusCheckMs = ms
+	local s = self:buildDirectStatus(ms)
+	local key = { tostring(s.enabled), s.networkTest, tostring(s.natMapping), tostring(s.udp), s.stage, tostring(s.lobbyId), tostring(s.lastEvent) }
+	for _, p in ipairs(s.peers) do
+		key[#key + 1] = p.netId .. ":" .. p.state
+	end
+	key = table.concat(key, "|")
+	local timed = s.stage == "Gathering" or s.stage == "Punching" or s.stage == "Connected"
+	if key == self._lastDirectStatusKey and not (timed and ms - (self._lastDirectStatusFireMs or 0) >= DIRECT_STATUS_REFRESH_MS) then
+		return
+	end
+	self._lastDirectStatusKey = key
+	self._lastDirectStatusFireMs = ms
+	self:_queue({ type = "system", message = s })
 end
 
 return RelayComms

@@ -12,6 +12,11 @@ local okSocket, socketModule = pcall(require, "socket")
 local socket = okSocket and socketModule or nil
 Platform.socket = socket
 
+--- An IPv4 UDP socket (LuaSocket 3's udp() bound to "*" is IPv6, which can't send to IPv4 addresses).
+function Platform.udp4()
+	return socket and (socket.udp4 and socket.udp4() or socket.udp()) or nil
+end
+
 function Platform.now()
 	if isLove and love.timer then
 		return love.timer.getTime()
